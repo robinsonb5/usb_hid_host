@@ -143,7 +143,6 @@ always @(posedge clk) begin
 end
 
 
-// FIXME - use one set of dat registers for all ports.
 integer j;
 
 // handle ukp data from packets

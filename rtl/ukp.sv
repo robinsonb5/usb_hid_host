@@ -119,11 +119,11 @@ reg  [7:0] wk [PORTS-1:0];  // W register
 reg  [7:0] sb;  // out value
 reg  [2:0] sadr;  // out4 / outb write ptr
 reg  [7:0] data;  // received data
-reg  [2:0] nrztxct, nrzrxct;  // NRZI trans/recv count for bit stuffing
+reg  [2:0] nrzct;  // NRZI trans/recv count for bit stuffing
 reg  [8:0] bitaddr;  // 0~512
 reg  [2:0] timing;  // T register (0~7)
 reg  [2:0] prescaler;  // clock prescaler for low-speed
-reg [15:0] interval = 1;  // frame interval counter
+reg [15:0] interval;  // frame interval counter
 reg  [7:0] delay    = 1;  // inter-packet delay counter
 reg  [9:0] conct [PORTS-1:0];  // watchdog counter
 
@@ -141,10 +141,12 @@ reg pc_override;
 reg [10:0] wpc [0:1];
 
 `ifdef VERILATOR
-wire interval_frame = interval == 30;
+localparam interval_limit = 30 - 1;
 `else
-wire interval_frame = interval == (FULL_SPEED ? 60000 : 12000) / PORTS;
+localparam interval_limit = (FULL_SPEED ? 60000 : 12000) / PORTS - 1;
 `endif
+
+wire interval_frame = (interval == 0) ? 1'b1 : 1'b0;  // Downcounting and comparing against 0 should be cheaper than comparing against a 16-bit constant.
 
 `ifdef VERILATOR
 wire timeout = 0;
@@ -228,7 +230,7 @@ assign transmission = state == S_TX2 && timing_0;
 
 // following flags have to be combined with sample
 assign data01  = bitaddr == 16 && (data[3:0] == 4'b0011 || data[3:0] == 4'b1011);
-assign payload = nrzrxct != 6 && bitaddr > 15 && !eop;
+assign payload = nrzct != 6 && bitaddr > 15 && !eop;
 
 assign busy = insth[3:0] != 14;  // op!=WAIT
 
@@ -371,10 +373,6 @@ always @(*) begin
         pc_step = 4'd0;
       end
       S_LOAD2: begin
-//        if (insth == 10) begin  // op=OUTR
-//          state_next = S_TX2;
-//          pc_step = 4'd0;
-//        end else
           state_next = S_OPCODE;
       end
       default: state_next = S_OPCODE;
@@ -395,7 +393,7 @@ always @(posedge clk) begin
     stall <= 1;
     eot <= 0;
     ug <= 2'b00;
-    interval <= 1;
+    interval <= interval_limit;
     delay <= 1;
     ukpstb <= 1'b0;
     ukprdy <= 1'b0;
@@ -429,9 +427,9 @@ always @(posedge clk) begin
 
     // framing
     if (interval_frame)
-      interval <= 1;
+      interval <= interval_limit;
     else
-      interval <= interval + 1;
+      interval <= interval - 1;
 
     // inter-packet delay
     if (!timeout && prescaler == 0)
@@ -494,8 +492,8 @@ always @(posedge clk) begin
 //            sadr <= 7;
 //          end  // op=OUTR
           11: begin
-            if (wk[port] > 0)
-              wk[port] <= wk[port] - 1;
+//            if (wk[port] > 0)  // No need to clamp
+            wk[port] <= wk[port] - 1;
           end  // op=DEC
           12: ;  // op=SAVE
           13: ;  // op=IN
@@ -540,7 +538,7 @@ always @(posedge clk) begin
         nak     <= 0;
         stall   <= 1;
         eot     <= 0;
-        nrzrxct <= 0;
+        nrzct <= 0;
         timing  <= 0;
         ukprdy  <= 1'b0;
         dis     <= 1;
@@ -578,7 +576,7 @@ always @(posedge clk) begin
       S_LOAD1: ;
       S_LOAD2: begin
         wk[port] <= load_data;
-        sb <= load_data;
+//        sb <= load_data;  // Not needed if we're not using OUTR
       end
       default: ;
     endcase
@@ -592,17 +590,17 @@ always @(posedge clk) begin
         nak   <= data[3:0] == 4'b1010;
         stall <= data[3:0] == 4'b1110;
       end
-      if (nrzrxct != 6 && !(&bitaddr)) begin  // ensure bitaddr won't overflow
+      if (nrzct != 6 && !(&bitaddr)) begin  // ensure bitaddr won't overflow
         data[6:0] <= data[7:1];
         data[7]   <= dis == di;  // testing bit equality
         bitaddr   <= bitaddr + 1;
       end
       if (dis == di)
-        nrzrxct <= nrzrxct + 1;
+        nrzct <= nrzct + 1;
       else
-        nrzrxct <= 0;
+        nrzct <= 0;
       // A stuffed bit holds bitaddr; defer the byte strobe to the next data bit.
-      if (ukprdy && nrzrxct != 6 && bitaddr[2:0] == 3'b000) begin
+      if (ukprdy && nrzct != 6 && bitaddr[2:0] == 3'b000) begin
         ukpdat <= data;
         if (wk[port] >= 15)  // ignore last two bytes (CRC of last part-packet)
           ukpstb <= 1'b1;
@@ -612,26 +610,26 @@ always @(posedge clk) begin
     // Transmission
     if (transmission) begin
       ug[port] <= 1;
-      if (!ug[port])  // clear nrztxct when packet is initiated
-        nrztxct <= 0;
+      if (!ug[port])  // clear nrzct when packet is initiated
+        nrzct <= 0;
       else if (dbit)
-        nrztxct <= nrztxct + 1;
+        nrzct <= nrzct + 1;
       else
-        nrztxct <= 0;
+        nrzct <= 0;
       if (insth[3:0] == 6) begin // || insth[3:0] == 10) begin  // op=OUTB, op=OUTR
-        if (nrztxct != 6) begin
+        if (nrzct != 6) begin
           up[port] <= dbit ?  up[port] : ~up[port];
           um[port] <= dbit ? ~up[port] :  up[port];
         end else begin
           up[port] <= ~up[port];
           um[port] <= up[port];
-          nrztxct <= 0;
+          nrzct <= 0;
         end
       end else begin  // op=OUT4
         up[port] <= sb[{sadr[2] | ~polarity, sadr[1:0]}];
         um[port] <= sb[{sadr[2] |  polarity, sadr[1:0]}];
       end
-      if (nrztxct != 6 && sadr > 0)
+      if (nrzct != 6 && sadr > 0)
         sadr <= sadr - 1;
     end
   end
